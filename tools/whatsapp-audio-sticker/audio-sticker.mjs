@@ -138,7 +138,9 @@ async function probe(file) {
 	return { duration, hasVideo: !!video, animated: !!video && (frames > 1 || (frames === 0 && duration > 0.2)) }
 }
 
-async function toWebp(input, workdir, maxSeconds = 10) {
+const seek = start => (start > 0 ? ['-ss', String(start)] : [])
+
+async function toWebp(input, workdir, maxSeconds = 10, start = 0) {
 	const { animated } = await probe(input)
 	const scale = 'scale=512:512:force_original_aspect_ratio=decrease,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=0x00000000'
 	const attempts = animated
@@ -149,9 +151,9 @@ async function toWebp(input, workdir, maxSeconds = 10) {
 	for (const [i, a] of attempts.entries()) {
 		const mid = path.join(workdir, `frame${i}.${animated ? 'gif' : 'png'}`)
 		const args = animated
-			? ['-y', '-i', input, '-t', String(Math.min(a.t, maxSeconds)), '-an', '-vf',
+			? ['-y', ...seek(start), '-i', input, '-t', String(Math.min(a.t, maxSeconds)), '-an', '-vf',
 				`${scale},fps=${a.fps},split[s0][s1];[s0]palettegen=reserve_transparent=1[p];[s1][p]paletteuse`, '-loop', '0', mid]
-			: ['-y', '-i', input, '-an', '-frames:v', '1', '-update', '1', '-vf', scale, mid]
+			: ['-y', ...seek(start), '-i', input, '-an', '-frames:v', '1', '-update', '1', '-vf', scale, mid]
 		await run('ffmpeg', ['-v', 'error', ...args])
 		const out = path.join(workdir, `sticker${i}.webp`)
 		await sharp(mid, { animated }).webp({ quality: a.q, loop: 0, effort: 6 }).toFile(out)
@@ -161,11 +163,11 @@ async function toWebp(input, workdir, maxSeconds = 10) {
 	throw new Error('Could not get the sticker under 1 MB; use a shorter/smaller input')
 }
 
-async function toOggOpus(input, workdir, maxSeconds) {
+async function toOggOpus(input, workdir, maxSeconds, start = 0) {
 	const out = path.join(workdir, 'sound.ogg')
 	// -vbr/-compression_level/-frame_duration/-avoid_negative_ts: without them phones show the
 	// sticker but refuse to play its sound (per the zapota implementation).
-	await run('ffmpeg', ['-v', 'error', '-y', '-i', input, '-vn', '-t', String(maxSeconds),
+	await run('ffmpeg', ['-v', 'error', '-y', ...seek(start), '-i', input, '-vn', '-t', String(maxSeconds),
 		'-ar', '16000', '-ac', '1', '-c:a', 'libopus', '-b:a', '32k', '-vbr', 'on', '-compression_level', '10',
 		'-frame_duration', '20', '-application', 'voip', '-avoid_negative_ts', 'make_zero', '-map_metadata', '-1',
 		'-f', 'ogg', out])
@@ -187,8 +189,8 @@ function waveformFromPcm(pcm, bars = 64) {
 	return new Uint8Array(peaks.map(p => Math.round((p / max) * 100)))
 }
 
-export async function prepareFiles(visual, audio, seconds, workdir) {
-	const [sticker, sound] = await Promise.all([toWebp(visual, workdir, seconds), toOggOpus(audio, workdir, seconds)])
+export async function prepareFiles(visual, audio, seconds, workdir, vStart = 0, aStart = 0) {
+	const [sticker, sound] = await Promise.all([toWebp(visual, workdir, seconds, vStart), toOggOpus(audio, workdir, seconds, aStart)])
 	return { sticker, sound }
 }
 
@@ -251,8 +253,8 @@ async function listGroups(auth, pair) {
 	sock.end(undefined)
 }
 
-async function send({ visual, audio, to, seconds, stanza, pair, auth, disappear, cliDisappear }, workdir) {
-	const { sticker, sound } = await prepareFiles(visual, audio, seconds, workdir)
+async function send({ visual, audio, to, seconds, stanza, pair, auth, disappear, cliDisappear, vStart, aStart }, workdir) {
+	const { sticker, sound } = await prepareFiles(visual, audio, seconds, workdir, vStart, aStart)
 	console.log(`sticker ${sticker.buffer.length} B (animated=${sticker.animated}), sound ${sound.buffer.length} B, ${sound.seconds}s`)
 
 	const sock = await connect(auth, pair)
@@ -403,6 +405,32 @@ async function checkCapture(file) {
 
 // ---------- CLI ----------
 
+/** "83", "1:23" or "0:01:23" -> 83 seconds */
+function parseTime(t) {
+	if (t === undefined) return 0
+	const secs = String(t).split(':').reduce((acc, part) => acc * 60 + Number(part), 0)
+	if (!Number.isFinite(secs) || secs < 0) throw new Error(`bad --start "${t}" (use seconds or m:ss)`)
+	return secs
+}
+
+async function download(url, workdir, start, seconds, n) {
+	const outBase = path.join(workdir, `download${n}`)
+	console.log(`downloading ${url} (${start}s to ${start + seconds}s)...`)
+	try {
+		await run('yt-dlp', ['--quiet', '--no-warnings', '--no-playlist',
+			'-f', 'bv*[height<=720]+ba/b[height<=720]/bv*+ba/b',
+			'--download-sections', `*${start}-${start + seconds + 1}`,
+			'--merge-output-format', 'mp4', '-o', `${outBase}.%(ext)s`, url], { maxBuffer: 16 * 1024 * 1024 })
+	} catch (err) {
+		if (err.code === 'ENOENT') throw new Error('yt-dlp is not installed. On a Mac: brew install yt-dlp')
+		throw new Error(`could not download ${url}:\n${err.stderr || err.message}`)
+	}
+	const { readdir } = await import('node:fs/promises')
+	const file = (await readdir(workdir)).find(f => f.startsWith(`download${n}.`))
+	if (!file) throw new Error(`yt-dlp finished but no file was saved for ${url}`)
+	return path.join(workdir, file)
+}
+
 const HERE = path.dirname(new URL(import.meta.url).pathname)
 const CONFIG = path.join(HERE, 'config.json') // your saved defaults (gitignored)
 
@@ -426,7 +454,8 @@ const USAGE = `usage:
   node audio-sticker.mjs send <video>                      one file = picture + sound
   node audio-sticker.mjs send <image|gif|video> <audio>    separate picture and sound
         any saved default can be overridden: --to <number|"Group name"> --seconds (1-30, WhatsApp: 10) --disappear 24h|7d|90d|off
-        --stanza text|media --pair <your number>
+        --start <s|m:ss> (where in the video to begin) --stanza text|media --pair <your number>
+        files can also be links (YouTube, TikTok, Instagram...): needs yt-dlp (brew install yt-dlp)
   node audio-sticker.mjs build <visual> [audio] [--out ./out]   make the files without sending
   node audio-sticker.mjs groups [--pair <number>]               list your groups (also links a phone)
   node audio-sticker.mjs logout                                 unlink, to send from a different phone
@@ -466,12 +495,23 @@ async function main() {
 		console.log(cmd === 'send' && opts.visual ? 'no recipient: pass --to or save one with the config command\n' + USAGE : USAGE)
 		process.exit(1)
 	}
-	await stat(opts.visual)
-	await stat(opts.audio)
+	const start = parseTime(opts.start)
 	const workdir = await mkdtemp(path.join(tmpdir(), 'audio-sticker-'))
 	try {
+		// Links (YouTube, TikTok, Instagram...) are downloaded with yt-dlp, only the part we need.
+		const downloaded = new Map()
+		const local = async input => {
+			if (!/^https?:\/\//i.test(input)) {
+				await stat(input)
+				return { file: input, start }
+			}
+			if (!downloaded.has(input)) downloaded.set(input, download(input, workdir, start, opts.seconds, downloaded.size))
+			return { file: await downloaded.get(input), start: 0 }
+		}
+		const v = await local(opts.visual), a = await local(opts.audio)
+		Object.assign(opts, { visual: v.file, vStart: v.start, audio: a.file, aStart: a.start })
 		if (opts.cmd === 'build') {
-			const { sticker, sound } = await prepareFiles(opts.visual, opts.audio, opts.seconds, workdir)
+			const { sticker, sound } = await prepareFiles(opts.visual, opts.audio, opts.seconds, workdir, opts.vStart, opts.aStart)
 			const out = opts.out ?? path.join(HERE, 'out')
 			await run('mkdir', ['-p', out])
 			await run('cp', [sticker.file, path.join(out, 'sticker.webp')])

@@ -25,7 +25,10 @@ Then, from anywhere:
 node audio-sticker.mjs send clip.mp4                # one video = picture + sound
 node audio-sticker.mjs send cat.gif meow.mp3        # separate picture and sound
 node audio-sticker.mjs send clip.mp4 --seconds 8    # override any default once
+node audio-sticker.mjs send "https://youtu.be/..." --start 1:05 --seconds 8   # a link, from 1:05
 ```
+- Links (YouTube, TikTok, Instagram, and others) are downloaded with `yt-dlp`, which you install with `brew install yt-dlp`. Only the part you need is downloaded.
+- `--start` picks where in the video or sound to begin. Use seconds (`65`) or minutes:seconds (`1:05`). The default is 0.
 - On the first send, link the phone. Scan the QR code, or add `--pair <your number>` to get a code instead.
 - The picture can be an image, a GIF or a video.
 - The sound can be any audio or video file. Only its first `--seconds` are used.
